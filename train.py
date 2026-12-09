@@ -75,6 +75,7 @@ def resolve_log_dir(args) -> str:
 
 def main():
     args = parse_args()
+    torch.manual_seed(args.seed)
 
     device = default_torch_device(args.device)
     num_envs = default_num_envs(args.num_envs)

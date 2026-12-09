@@ -120,6 +120,7 @@ def main():
     print(f"Конфиг сохранён: {config_path}")
 
     runner = OnPolicyRunner(brax_env, cfg_dict, log_dir, device=device)
+    runner.logger.git_status_repos[:] = [__file__]
 
     if args.resume:
         print(f"Загрузка чекпоинта: {args.resume}")

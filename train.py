@@ -11,6 +11,8 @@ import json
 import os
 import time
 from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from device_utils import (
     apply_mjx_overrides_to_playground_cfg,
@@ -30,6 +32,37 @@ from config import ENV_NAME, build_runner_cfg
 jax.config.update("jax_default_matmul_precision", "highest")
 
 
+def checkpoints(directory):
+    return sorted(
+        (path for path in Path(directory).glob("model_*.pt") if path.stem[6:].isdigit()),
+        key=lambda path: int(path.stem[6:]),
+    )
+
+
+class CheckpointRunner(OnPolicyRunner):
+    def save(self, path, infos=None):
+        self.logger.writer.flush()
+        checkpoint = self.alg.save()
+        checkpoint["iter"] = self.current_learning_iteration
+        checkpoint["infos"] = {
+            **(infos or {}),
+            "training_seconds": self.prior_training_seconds + time.monotonic() - self.started_at,
+        }
+        target = Path(path)
+        with NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as file:
+            temporary = Path(file.name)
+        try:
+            torch.save(checkpoint, temporary)
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        self.logger.save_model(path, self.current_learning_iteration)
+        if self.keep_checkpoints:
+            for older in checkpoints(target.parent)[:-self.keep_checkpoints]:
+                older.unlink(missing_ok=True)
+        print(f"Чекпоинт: {target.name}", flush=True)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Обучение PandaPickCube (RSL-RL PPO)")
     parser.add_argument("--exp_name", type=str, default=None,
@@ -37,7 +70,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num_envs", type=int, default=None,
                         help="Число параллельных сред (по умолчанию: 4096 на CUDA, меньше на CPU/MPS)")
     parser.add_argument("--max_iters", type=int, default=1001,
-                        help="Количество итераций обучения (default: 1001)")
+                        help="Итоговое число итераций обучения, включая предыдущие сеансы")
+    parser.add_argument("--iterations-per-run", type=int,
+                        help="Число итераций за один запуск")
+    parser.add_argument("--keep-checkpoints", type=int,
+                        help="Число последних контрольных точек, которые нужно хранить")
     parser.add_argument("--device", type=str, default=None,
                         help="Устройство PyTorch (по умолчанию: лучший доступный cuda/mps/cpu)")
     parser.add_argument("--resume", type=str, default=None,
@@ -54,6 +91,10 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if (args.reward_component is None) != (args.reward_weight is None):
         parser.error("--reward-component и --reward-weight нужно задавать вместе")
+    for option in ("max_iters", "iterations_per_run", "keep_checkpoints", "save_interval"):
+        value = getattr(args, option)
+        if value is not None and value < 1:
+            parser.error(f"{option}: нужно положительное целое число")
     return args
 
 
@@ -114,29 +155,52 @@ def main():
     cfg_dict["save_interval"] = args.save_interval
 
     # Сохраняем конфиг до создания runner'а (construct_algorithm делает pop на actor/critic)
-    config_path = os.path.join(log_dir, "config.json")
-    with open(config_path, "w") as f:
-        json.dump(cfg_dict, f, indent=2, default=str)
+    config_path = Path(log_dir) / "config.json"
+    settings = {"seed": args.seed, "num_envs": num_envs, "max_iters": args.max_iters,
+                "reward_component": args.reward_component, "reward_weight": args.reward_weight}
+    if config_path.is_file():
+        previous = json.loads(config_path.read_text(encoding="utf-8"))
+        if previous.get("run_settings", settings) != settings:
+            raise ValueError(f"Настройки эксперимента изменились: {config_path}")
+    else:
+        temporary = config_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({**cfg_dict, "run_settings": settings}, indent=2, default=str),
+                             encoding="utf-8")
+        temporary.replace(config_path)
     print(f"Конфиг сохранён: {config_path}")
 
-    runner = OnPolicyRunner(brax_env, cfg_dict, log_dir, device=device)
+    runner = CheckpointRunner(brax_env, cfg_dict, log_dir, device=device)
     runner.logger.git_status_repos[:] = [__file__]
+    runner.prior_training_seconds = 0.0
+    runner.keep_checkpoints = args.keep_checkpoints
 
     if args.resume:
         print(f"Загрузка чекпоинта: {args.resume}")
-        runner.load(args.resume, map_location=device)
+        infos = runner.load(args.resume, map_location=device) or {}
+        runner.prior_training_seconds = infos.get("training_seconds", 0.0)
+        runner.current_learning_iteration += 1
+        runner.alg.learning_rate = runner.alg.optimizer.param_groups[0]["lr"]
+
+    remaining = args.max_iters - runner.current_learning_iteration
+    if remaining <= 0:
+        return
+    iterations = min(remaining, args.iterations_per_run or remaining)
+    # Оставляем последнему сеансу достаточно шагов, чтобы закончить хотя бы один эпизод.
+    episode_iterations = -(-env_cfg.episode_length // cfg_dict["num_steps_per_env"])
+    if remaining - iterations < episode_iterations:
+        iterations = remaining
 
     print("=" * 60)
     print("  Начинаю обучение...")
     print("=" * 60)
     print()
 
-    t_start = time.time()
+    runner.started_at = time.monotonic()
     runner.learn(
-        num_learning_iterations=args.max_iters,
+        num_learning_iterations=iterations,
         init_at_random_ep_len=False,
     )
-    elapsed = time.time() - t_start
+    elapsed = time.monotonic() - runner.started_at
 
     print()
     print("=" * 60)

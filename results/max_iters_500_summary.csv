@@ -1,0 +1,2 @@
+experiment,checkpoint,mean_reward,successes,grasps,episodes,training_seconds
+max_iters_500,model_499.pt,1334.3177490234375,8,10,10,2197

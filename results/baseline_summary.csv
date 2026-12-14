@@ -1,0 +1,2 @@
+experiment,checkpoint,mean_reward,successes,grasps,episodes,training_seconds
+baseline,model_1000.pt,1356.2275390625,10,10,10,4566

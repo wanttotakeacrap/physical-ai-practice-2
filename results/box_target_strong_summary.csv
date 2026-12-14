@@ -1,0 +1,2 @@
+experiment,checkpoint,mean_reward,successes,grasps,episodes,training_seconds
+box_target_strong,model_1000.pt,1068.7982177734375,0,0,10,4455

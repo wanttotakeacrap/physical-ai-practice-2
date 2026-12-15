@@ -1,0 +1,2 @@
+experiment,checkpoint,mean_reward,successes,grasps,episodes,training_seconds
+gripper_box_zero,model_1000.pt,81.83804321289062,0,0,10,3927

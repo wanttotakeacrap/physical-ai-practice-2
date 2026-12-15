@@ -1,0 +1,2 @@
+experiment,checkpoint,mean_reward,successes,grasps,episodes,training_seconds
+qpos_strong,model_1000.pt,4537.75146484375,0,0,10,4017
